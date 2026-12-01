@@ -1113,7 +1113,8 @@ Check your Browserslist config to be sure that your targets are set up correctly
             HISTORY: 'okey_history',
             SETTINGS: 'okey_settings',
             ACTIVE_MATCH: 'okey_active_match',
-            ACTIVE_MATCHES: 'okey_active_matches'
+            ACTIVE_MATCHES: 'okey_active_matches',
+            DELETED: 'okey_deleted'
         };
         const DEFAULT_SETTINGS = {
             normalBonus: -20,
@@ -1139,6 +1140,8 @@ Check your Browserslist config to be sure that your targets are set up correctly
         let settings = { ...DEFAULT_SETTINGS };
         let activeMatch = null;
         let activeMatches = [];
+        // بصمات الحذف: كل مباراة تُحذف يُسجَّل رقمها هنا حتى لا ترجع من السحابة
+        let deletedRecords = { active: {}, history: {} };
 
         let newMatchMode = 'team';
         let newMatchSlots = ['', '', '', ''];
@@ -1209,6 +1212,11 @@ Check your Browserslist config to be sure that your targets are set up correctly
                     const oldMatch = old ? JSON.parse(old) : null;
                     activeMatches = oldMatch ? [oldMatch] : [];
                 }
+                const dl = localStorage.getItem(STORAGE_KEYS.DELETED);
+                if (dl) {
+                    const parsedDl = JSON.parse(dl) || {};
+                    deletedRecords = { active: parsedDl.active || {}, history: parsedDl.history || {} };
+                }
                 activeMatch = null;
             } catch (e) {
                 console.error('Error loading storage:', e);
@@ -1230,13 +1238,38 @@ Check your Browserslist config to be sure that your targets are set up correctly
             pushToFirestore(key, null);
         }
 
+        // ===== بصمات الحذف =====
+        function historyRecordKey(m) {
+            return m && (m.id || ((m.startTime || '') + '_' + (m.endTime || '')));
+        }
+
+        function markDeleted(kind, id) {
+            if (!id) return;
+            if (!deletedRecords[kind]) deletedRecords[kind] = {};
+            deletedRecords[kind][id] = Date.now();
+            saveToStorage(STORAGE_KEYS.DELETED, deletedRecords);
+        }
+
+        function markDeletedMany(kind, ids) {
+            if (!ids || !ids.length) return;
+            if (!deletedRecords[kind]) deletedRecords[kind] = {};
+            const now = Date.now();
+            ids.forEach(id => { if (id) deletedRecords[kind][id] = now; });
+            saveToStorage(STORAGE_KEYS.DELETED, deletedRecords);
+        }
+
+        function isDeleted(kind, id) {
+            return !!(id && deletedRecords[kind] && deletedRecords[kind][id]);
+        }
+
         // ===== مزامنة فايربيس (Firestore) — مشاركة البيانات بين كل من يفتح الرابط =====
         const FB_DOC_MAP = {
             [STORAGE_KEYS.PLAYERS]: 'players',
             [STORAGE_KEYS.TEAMS]: 'teams',
             [STORAGE_KEYS.HISTORY]: 'history',
             [STORAGE_KEYS.SETTINGS]: 'settings',
-            [STORAGE_KEYS.ACTIVE_MATCHES]: 'activeMatches'
+            [STORAGE_KEYS.ACTIVE_MATCHES]: 'activeMatches',
+            [STORAGE_KEYS.DELETED]: 'deleted'
         };
         let fbDb = null;
         let fbReady = false;
@@ -1361,19 +1394,37 @@ Check your Browserslist config to be sure that your targets are set up correctly
                 try { localStorage.setItem(storageKey, JSON.stringify(savedTeams)); } catch (e) {}
                 if (r.addedFromLocal) pushToFirestore(STORAGE_KEYS.TEAMS, savedTeams);
             } else if (storageKey === STORAGE_KEYS.HISTORY) {
-                const r = mergeByKey(matchHistory, value, m => m.id || (m.startTime + '_' + m.endTime));
+                const remoteList = (value || []).filter(m => m && !isDeleted('history', historyRecordKey(m)));
+                const localList = matchHistory.filter(m => m && !isDeleted('history', historyRecordKey(m)));
+                const r = mergeByKey(localList, remoteList, historyRecordKey);
                 r.merged.sort((a, b) => (b.endTime || 0) - (a.endTime || 0));
                 matchHistory = r.merged;
                 try { localStorage.setItem(storageKey, JSON.stringify(matchHistory)); } catch (e) {}
-                if (r.addedFromLocal) pushToFirestore(STORAGE_KEYS.HISTORY, matchHistory);
+                const removedInCloud = (value || []).length !== remoteList.length;
+                if (r.addedFromLocal || removedInCloud) pushToFirestore(STORAGE_KEYS.HISTORY, matchHistory);
             } else if (storageKey === STORAGE_KEYS.SETTINGS) {
                 settings = { ...DEFAULT_SETTINGS, ...(value || {}) };
                 try { localStorage.setItem(storageKey, JSON.stringify(value)); } catch (e) {}
+            } else if (storageKey === STORAGE_KEYS.DELETED) {
+                const remote = value || {};
+                let changed = false;
+                const merged = { active: { ...(remote.active || {}) }, history: { ...(remote.history || {}) } };
+                ['active', 'history'].forEach(kind => {
+                    Object.keys(deletedRecords[kind] || {}).forEach(id => {
+                        if (!merged[kind][id]) { merged[kind][id] = deletedRecords[kind][id]; changed = true; }
+                    });
+                });
+                deletedRecords = merged;
+                try { localStorage.setItem(storageKey, JSON.stringify(deletedRecords)); } catch (e) {}
+                if (changed) pushToFirestore(STORAGE_KEYS.DELETED, deletedRecords);
             } else if (storageKey === STORAGE_KEYS.ACTIVE_MATCHES) {
-                const r = mergeByKey(activeMatches, value, m => m.id);
+                const remoteList = (value || []).filter(m => m && !isDeleted('active', m.id));
+                const localList = activeMatches.filter(m => m && !isDeleted('active', m.id));
+                const r = mergeByKey(localList, remoteList, m => m.id);
                 activeMatches = r.merged;
                 try { localStorage.setItem(storageKey, JSON.stringify(activeMatches)); } catch (e) {}
-                if (r.addedFromLocal) pushToFirestore(STORAGE_KEYS.ACTIVE_MATCHES, activeMatches);
+                const removedInCloud = (value || []).length !== remoteList.length;
+                if (r.addedFromLocal || removedInCloud) pushToFirestore(STORAGE_KEYS.ACTIVE_MATCHES, activeMatches);
                 if (activeMatch) {
                     activeMatch = activeMatches.find(m => m.id === activeMatch.id) || null;
                 }
@@ -1688,6 +1739,7 @@ Check your Browserslist config to be sure that your targets are set up correctly
 
         function confirmDeleteOngoingMatch(matchId) {
             openConfirmDialog('حذف المباراة الجارية', 'سيتم حذف هذه المباراة نهائياً دون حفظها في السجل. هل أنت متأكد؟', () => {
+                markDeleted('active', matchId);
                 activeMatches = activeMatches.filter(x => x.id !== matchId);
                 saveToStorage(STORAGE_KEYS.ACTIVE_MATCHES, activeMatches);
                 if (activeMatch && activeMatch.id === matchId) activeMatch = null;
@@ -3192,6 +3244,7 @@ Check your Browserslist config to be sure that your targets are set up correctly
 
             const finishedId = activeMatch.id;
             activeMatch = null;
+            markDeleted('active', finishedId);
             activeMatches = activeMatches.filter(m => m.id !== finishedId);
             saveToStorage(STORAGE_KEYS.ACTIVE_MATCHES, activeMatches);
             stopTimers();
@@ -3557,6 +3610,7 @@ Check your Browserslist config to be sure that your targets are set up correctly
 
         function confirmClearHistory() {
             openConfirmDialog('مسح السجل', 'هل تريد حذف جميع المباريات السابقة نهائياً؟', () => {
+                markDeletedMany('history', matchHistory.map(historyRecordKey));
                 matchHistory = [];
                 saveToStorage(STORAGE_KEYS.HISTORY, matchHistory);
                 renderHistoryScreen();
@@ -3567,6 +3621,7 @@ Check your Browserslist config to be sure that your targets are set up correctly
         function confirmDeleteHistoryMatch(idx) {
             if (idx === null || idx === undefined || !matchHistory[idx]) return;
             openConfirmDialog('حذف المباراة', 'هل تريد حذف هذه المباراة نهائياً من السجل؟', () => {
+                markDeleted('history', historyRecordKey(matchHistory[idx]));
                 matchHistory.splice(idx, 1);
                 saveToStorage(STORAGE_KEYS.HISTORY, matchHistory);
                 showToast('تم حذف المباراة');
